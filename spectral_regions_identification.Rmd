@@ -1,0 +1,253 @@
+---
+title: "Pure sugars and citric acid indiv and combined"
+author: "AK"
+date: "2025-08-28"
+output: html_document
+---
+
+```{r}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+
+setwd("F:/CSVs_pure_sugars_and_citric_acid")
+
+pure_sug_cit <- read.csv("Pure_sugars_and_citric_acid_indiv_and_combined.csv", header = FALSE, skip = 1)
+
+#  Use the first row as column names
+colnames(pure_sug_cit) <- as.character(unlist(pure_sug_cit[1, ]))
+
+# Remove that row (header)
+pure_sug_cit <- pure_sug_cit[-1, ]
+
+pure_sug_cit[[1]] <- as.numeric(pure_sug_cit[[1]])
+
+offset_df_pure_sug_cit <- pure_sug_cit[, c(1, grep("OffsetBaselined", names(pure_sug_cit)))]
+
+# Rename columns manually
+colnames(offset_df_pure_sug_cit) <- c("Wavenumber", "glucose", "sucrose", "fructose", "cit_acid", "blend_all")
+
+```
+
+```{r}
+
+# make sure y-columns are numeric
+offset_df_pure_sug_cit <- offset_df_pure_sug_cit %>%
+  mutate(across(-Wavenumber, ~ as.numeric(.)))
+
+# long format for faceting (keep your preferred panel order)
+long_pure <- offset_df_pure_sug_cit %>%
+  pivot_longer(-Wavenumber, names_to = "analyte", values_to = "intensity") %>%
+  mutate(analyte = factor(analyte,
+                          levels = c("glucose", "sucrose", "fructose", "cit_acid", "blend_all")))
+
+# facet plot (one panel per column)
+p <- ggplot(long_pure, aes(x = Wavenumber, y = intensity)) +
+  geom_line() +
+  scale_x_reverse() +                                # common for spectra; remove if not desired
+  facet_wrap(~ analyte, ncol = 1, scales = "free_y") +  # five stacked panels in one image
+  labs(x = "Wavenumber (cm^-1)", y = "Offset baselined intensity (a.u.)",
+       title = "Pure sugars & citric acid spectra") +
+  theme_minimal()
+
+p
+
+# Optional: save as a single image
+# ggsave("pure_sugars_faceted_spectra.png", p, width = 8, height = 10, dpi = 300)
+
+
+```
+
+```{r}
+
+# containers (named by column)
+plots_pure  <- list()
+series_pure <- list()
+
+cols_to_plot <- c("glucose", "sucrose", "fructose", "cit_acid", "blend_all")
+
+# ensure numeric
+offset_df_pure_sug_cit[cols_to_plot] <- lapply(offset_df_pure_sug_cit[cols_to_plot], as.numeric)
+
+for (nm in cols_to_plot) {
+  p <- ggplot(offset_df_pure_sug_cit, aes(Wavenumber, .data[[nm]])) +
+    geom_line(linewidth = 0.7) +
+    # scale_x_reverse() +
+    scale_y_continuous(labels = scales::label_number(accuracy = 1)) +
+    labs(title = paste("Spectrum:", nm),
+         x = "Wavenumber (cm^-1)",
+         y = "Offset-baselined intensity (a.u.)") +
+    theme_minimal(base_size = 12) +
+    theme(plot.title.position = "plot")
+  print(p)
+  # ggsave(paste0("spectrum_", nm, ".png"), p, width = 7, height = 4.5, dpi = 300)
+  
+    plots_pure[[nm]]  <- p
+  series_pure[[nm]] <- data.frame(
+    Wavenumber = offset_df_pure_sug_cit$Wavenumber,
+    intensity  = offset_df_pure_sug_cit[[nm]],
+    group      = paste0("Pure: ", nm),
+    stringsAsFactors = FALSE
+  )
+}
+
+
+
+```
+
+```{r}
+unripe_berry <- read.csv("unripe_berry_unspiked_spiked.csv", header = FALSE, skip = 1)
+
+#  Use the first row as column names
+colnames(unripe_berry) <- as.character(unlist(unripe_berry[1, ]))
+
+# Remove that row (header)
+unripe_berry <- unripe_berry[-1, ]
+
+unripe_berry[[1]] <- as.numeric(unripe_berry[[1]])
+
+offset_df_unripe_berry <- unripe_berry[, c(1, grep("OffsetBaselined", names(unripe_berry)))]
+
+# Rename columns manually
+colnames(offset_df_unripe_berry) <- c("Wavenumber", "unripe", "unR_Fr", "unR_FrGl", "unR_FrGlSu", "unR_FrGlSuCa", "berry", "bry_Fr", "bry_FrGl", "bry_FrGlSu", "bry_FrGlSuCa")
+
+```
+
+```{r}
+
+# containers (named by column)
+plots_berry  <- list()
+series_berry <- list()
+
+# columns to plot (in your order)
+cols_to_plot <- c(
+  "unripe", "unR_Fr", "unR_FrGl", "unR_FrGlSu", "unR_FrGlSuCa",
+  "berry", "bry_Fr", "bry_FrGl", "bry_FrGlSu", "bry_FrGlSuCa"
+)
+
+# make sure they're numeric
+offset_df_unripe_berry[cols_to_plot] <-
+  lapply(offset_df_unripe_berry[cols_to_plot], as.numeric)
+
+# loop and print each plot
+for (nm in cols_to_plot) {
+  p <- ggplot(offset_df_unripe_berry, aes(x = Wavenumber, y = .data[[nm]])) +
+    geom_line(linewidth = 0.5) +
+    # scale_x_reverse() +   # uncomment if you want the spectroscopy convention
+    labs(title = paste("Spectrum:", nm),
+         x = "Wavenumber (cm^-1)",
+         y = "Offset-baselined intensity (a.u.)") +
+    theme_minimal(base_size = 12) +
+    theme(plot.title.position = "plot")
+  print(p)
+
+  # Optional: save each plot
+  # ggsave(paste0("unripe_berry_", nm, ".png"), p, width = 7, height = 4.5, dpi = 300)
+  
+    plots_berry[[nm]]  <- p
+  series_berry[[nm]] <- data.frame(
+    Wavenumber = offset_df_unripe_berry$Wavenumber,
+    intensity  = offset_df_unripe_berry[[nm]],
+    group      = paste0("Berry: ", nm),
+    stringsAsFactors = FALSE
+  )
+}
+
+
+```
+
+
+```{r}
+# bringing df from F:/CSVs_spectral_data/raspData_prep_SG_SNV_avg.Rmd
+
+lines_series <- readRDS("F:/CSVs_spectral_data/lines_series_raw.rds")
+
+
+```
+
+```{r}
+# function to overlay plots
+
+overlay <- function(pure = character(),
+                    berry = character(),
+                    lines = character(),                 # NEW
+                    normalize = TRUE,
+                    title = "Overlay",
+                    lwd = 0.35,
+                    legend_pos = "top",
+                    save_path = NULL,
+                    save_width = 12, save_height = 7,
+                    series_pure  = NULL,                 # NEW: allow passing lists explicitly
+                    series_berry = NULL,                 # (falls back to globals if NULL)
+                    series_lines = NULL) {               # NEW
+
+  # Fallback to globals if lists not supplied
+  if (is.null(series_pure))  series_pure  <- get0("series_pure",  ifnotfound = list())
+  if (is.null(series_berry)) series_berry <- get0("series_berry", ifnotfound = list())
+  if (is.null(series_lines)) series_lines <- get0("lines_series", ifnotfound = list())
+
+  # Assemble data by name lookup
+  df <- dplyr::bind_rows(
+    if (length(pure))  dplyr::bind_rows(lapply(pure,  function(nm) series_pure[[nm]])),
+    if (length(berry)) dplyr::bind_rows(lapply(berry, function(nm) series_berry[[nm]])),
+    if (length(lines)) dplyr::bind_rows(lapply(lines, function(nm) series_lines[[nm]]))
+  )
+
+  # Optional normalization (0–1 per curve)
+  if (normalize) {
+    df <- df %>%
+      dplyr::group_by(group) %>%
+      dplyr::mutate(intensity = intensity / max(intensity, na.rm = TRUE)) %>%
+      dplyr::ungroup()
+  }
+
+  # Linetypes by prefix (Pure = solid, Berry = longdash, Line = dotted)
+  groups <- unique(df$group)
+  ltypes <- ifelse(grepl("^Pure", groups), "solid",
+                   ifelse(grepl("^Berry", groups), "longdash", "twodash"))
+  names(ltypes) <- groups
+
+  g <- ggplot2::ggplot(df, ggplot2::aes(Wavenumber, intensity,
+                                        color = group, linetype = group)) +
+    ggplot2::geom_line(linewidth = lwd) +
+    ggplot2::scale_linetype_manual(values = ltypes) +
+    ggplot2::labs(x = "Wavenumber (cm^-1)",
+                  y = if (normalize) "Normalized intensity (0–1)" else "Offset-baselined intensity (a.u.)",
+                  title = title) +
+    ggplot2::theme_minimal(base_size = 12) +
+    ggplot2::theme(legend.position = legend_pos,
+                   legend.title = ggplot2::element_blank())
+
+  if (!is.null(save_path))
+    ggplot2::ggsave(save_path, g, width = save_width, height = save_height, dpi = 300)
+
+  g
+}
+
+
+
+```
+
+```{r}
+# one pure vs one berry, thin lines, dashed berry
+overlay(pure = "blend_all", lines = "LineRaw:67",
+        normalize = TRUE, title = "Sugars plus cit.acid vs Line 67",
+        series_pure = series_pure, series_lines = lines_series, lwd = 0.6)
+
+```
+
+```{r}
+# one pure vs one berry, thin lines, dashed berry
+overlay(pure = "blend_all", lines = "LineRaw:28",
+        normalize = TRUE, title = "Sugars plus cit.acid vs Line 28",
+        series_pure = series_pure, series_lines = lines_series, lwd = 0.6)
+
+```
+
+```{r}
+
+```

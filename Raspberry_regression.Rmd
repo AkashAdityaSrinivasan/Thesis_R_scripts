@@ -1,0 +1,630 @@
+---
+title: "Raspberries_Regression"
+author: "AK"
+date: "2025-08-10"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+
+
+```{r}
+library(readxl)
+library(dplyr)
+library(stringr)
+library(tidyr)
+library(mlr3)
+library(mlr3learners)
+library(mlr3tuning)
+library(paradox)
+library(ggplot2)
+library(pls)
+install.packages("janitor")
+library(janitor)
+
+
+setwd("F:/Regression_modelling/Raspberry_Modelling")
+
+```
+
+
+
+```{r}
+# reading data from the files and cleaning the NA columns and rows
+
+scan_and_s_no <- read_excel(
+  "F:/Regression_modelling/Raspberry_Modelling/Samples_and_scan_numbers.xlsx", 
+  sheet = "Sheet1") %>% janitor::clean_names()
+
+lines_with_sugars1 <- read_excel(
+  "F:/Regression_modelling/Raspberry_Modelling/Raspberry_lines_chosen_for_SORS _ with sugars.xlsx", 
+  sheet = "Sheet1") %>% janitor::clean_names()
+
+lines_with_sugars2 <- read_excel(
+  "F:/Regression_modelling/Raspberry_Modelling/other_raspberry_lines_ with_sugar.xlsx" , 
+  sheet = "Sheet1" ) %>% janitor::clean_names()
+
+# function to remove the rows and columns that are entirely NA
+clean_na <- function(df) {
+  df %>%
+    filter(!if_all(everything(), is.na)) %>%
+    select(where(~ !all(is.na(.x))))
+}
+
+lines_with_sugars1 <- clean_na(lines_with_sugars1)
+lines_with_sugars2 <- clean_na(lines_with_sugars2)
+
+lines_with_sugars1 <- lines_with_sugars1 %>%
+  filter(!if_all(where(is.numeric), is.na))
+
+
+
+```
+
+
+```{r}
+# matching the sample names with the sample IDs
+s_names_ids <- scan_and_s_no %>% 
+  select(cleaned_base,id) %>%
+  mutate(id = str_remove(id, "_R[0-9]+$")) %>%  
+  distinct() %>% 
+  # Getting the last token after the final underscore
+  mutate(last_token = str_extract(cleaned_base, "[^_]+$")) %>%
+  
+  # Build the target code in a new column `suffixes`
+  mutate(
+    suffixes = case_when(
+      str_detect(last_token, "^P[0-9]+$") ~ last_token, # keep P-prefixed codes
+      str_detect(last_token, "^[0-9]+$")   ~ paste0("F", last_token), # add F to pure numbers
+      TRUE ~ NA_character_                                  
+    )
+  )
+```
+
+```{r}
+
+# cleaning the names of the columns
+
+lines_with_sugars1 <- lines_with_sugars1 %>%
+  rename(suffixes = x1) %>% 
+  rename_with(~ str_replace(.x, "^frutose", "fructose"),
+              starts_with("frutose"))
+
+lines_with_sugars2 <- lines_with_sugars2 %>%
+  rename(suffixes = sample_i_ds)
+
+# matching the rows of 
+matched_all <- bind_rows(
+  lines_with_sugars1 %>%
+    mutate(suffixes = str_squish(as.character(suffixes))) %>%
+    semi_join(s_names_ids %>% select(suffixes), by = "suffixes"),
+  
+  lines_with_sugars2 %>%
+    mutate(suffixes = str_squish(as.character(suffixes))) %>%
+    semi_join(s_names_ids %>% select(suffixes), by = "suffixes")
+)
+
+
+```
+
+
+
+```{r}
+# creating a final data frame to be used in the downstream analysis
+
+final_df <- matched_all %>%
+  filter(suffixes != "F18") %>%                                # drop both F18s
+  left_join(s_names_ids %>% select(suffixes, id), by = "suffixes")  # add id
+
+
+```
+
+
+
+```{r}
+# reading the raspberry spectral data
+
+ras_spec_data <- read.csv("F:/Regression_modelling/Raspberry_Modelling/rasp_sample_SG_SNV_final.csv")
+
+# Standardise both columns as numbers
+final_df <- final_df %>% mutate(id = as.integer(id))
+
+ras_spec_data <- ras_spec_data %>% 
+  mutate(sample_id = as.integer(sample_id))
+
+# 68 smaples matched with 
+
+rasp_matched_rows <-  ras_spec_data %>%
+  semi_join(final_df, by = c("sample_id" = "id"))
+
+
+# 2) sanity checks
+setequal(final_df$id, rasp_matched_rows$sample_id)        # should be TRUE
+any(duplicated(final_df$id))                               # should be FALSE
+any(duplicated(rasp_matched_rows$sample_id)) 
+
+# continuation of sanity check
+# quick counts
+length(unique(final_df$id))
+length(unique(rasp_matched_rows$sample_id))
+
+# which IDs are only in final_df?
+only_in_final <- setdiff(final_df$id, rasp_matched_rows$sample_id)
+only_in_final
+
+# which IDs are only in ras_spec_data?
+only_in_rasp  <- setdiff(rasp_matched_rows$sample_id, final_df$id)
+only_in_rasp
+
+
+final_df %>% filter(id %in% only_in_final)
+rasp_matched_rows %>% filter(sample_id %in% only_in_rasp)
+
+
+```
+
+# Regression
+
+```{r}
+# intial testings to see proper alignment and identical values 
+
+identical(final_df$id, rasp_matched_rows$sample_id)
+
+idx_rasp_matched <- match(rasp_matched_rows$sample_id, final_df$id)  # positions of rasp IDs inside final_df
+final_df <- final_df[idx_rasp_matched, ]
+
+# quick checks
+stopifnot(!any(is.na(idx_rasp_matched)))                 # every rasp ID found in final_df
+identical(final_df$id, rasp_matched_rows$sample_id)  
+
+
+##########################
+# for using the targets in ML involving PCA as predictors
+
+final_df %>%
+  select(id, fructose_mean, glucose_mean, sucrose_mean) %>%
+  arrange(id) %>%
+  readr::write_csv("F:/Regression_modelling/Raspberry_Modelling/final_df_68.csv")
+
+##########################
+
+```
+
+
+```{r}
+# creating a data frame for generating train and test tasks
+df_rasp_fruc <- rasp_matched_rows %>%
+  select(sample_id, everything()) %>%                 # keep ID visible
+  mutate(fructose_mean = final_df$fructose_mean)
+
+# declaring a task. Target is provided, all other columns are treated as features, which is not desirable
+task_rasp_fruc <- TaskRegr$new(
+  id = "fructose_rf",
+  backend = df_rasp_fruc,
+  target = "fructose_mean"
+)
+
+# explicitly stating that (sample_id) is not a feature 
+task_rasp_fruc$select(setdiff(task_rasp_fruc$feature_names, "sample_id"))
+
+# splitting the data for training and testing
+set.seed(123)
+rasp_fruc_train_test_split <-  rsmp("holdout", ratio = 0.8)
+rasp_fruc_train_test_split$instantiate(task_rasp_fruc)
+
+# number of features the model will actually see
+p <- length(task_rasp_fruc$feature_names)
+
+learner_rf <- lrn(
+  "regr.ranger",
+  num.trees       = 500,                       # fixed; stable
+  importance      = "permutation",
+  mtry            = to_tune( max(1L, floor(sqrt(p)/2)), min(p, floor(sqrt(p)*2)) ),
+  min.node.size   = to_tune(1L, 20L),
+  sample.fraction = to_tune(0.5, 1.0),
+  splitrule       = to_tune(c("variance", "extratrees"))
+)
+
+# inner CV used during tuning (on the training split)
+inner_rsmp  <- rsmp("cv", folds = 5)
+
+# what we optimize for
+measure     <- msr("regr.rmse")
+
+# how the search explores the space + when it stops
+tuner       <- tnr("random_search")
+terminator  <- trm("evals", n_evals = 50)
+
+# AutoTuner 
+at_rf <- AutoTuner$new(
+  learner     = learner_rf,   # has to_tune() ranges
+  resampling  = inner_rsmp,   # 5-fold CV inside tuning
+  measure     = measure,      # regr.rmse
+  tuner       = tuner,        # random_search
+  terminator  = terminator    # 50 evaluations
+)
+
+# get train/test row ids from the holdout split
+train_ids_rasp_fruc <- rasp_fruc_train_test_split$train_set(1)
+test_ids_rasp_fruc  <- rasp_fruc_train_test_split$test_set(1)
+
+# train the tuned model on the training rows
+at_rf$train(task_rasp_fruc, train_ids_rasp_fruc)
+
+# predict on the test rows
+pred <- at_rf$predict(task_rasp_fruc, test_ids_rasp_fruc)
+
+# evaluate
+rmse_val <- pred$score(msr("regr.rmse"))
+rsq_val  <- pred$score(msr("regr.rsq"))
+
+rmse_val
+rsq_val
+
+# # Best hyperparameters chosen by the tuner
+# best_params <- at_rf$learner$param_set$values
+# best_params
+# 
+# # Variable importance from the tuned ranger model
+# vip <- at_rf$learner$model$variable.importance
+# vip <- sort(vip, decreasing = TRUE)
+# 
+# # Peek at the most important wavenumbers
+# head(vip, 15)
+# 
+# 
+# library(ggplot2)
+# 
+# # Build a small data frame for plotting + auditing
+# # extract IDs as a vector
+# ids_test <- task_rasp_fruc$data(rows = test_ids_rasp_fruc, cols = "base_id")[["base_id"]]
+# 
+# # build a clean data frame
+# pred_df <- data.frame(
+#   base_id   = ids_test,
+#   observed  = pred$truth,
+#   predicted = pred$response,
+#   check.names = FALSE
+# )
+# 
+# 
+# ggplot(pred_df, aes(observed, predicted)) +
+#   geom_point() +
+#   geom_abline(intercept = 0, slope = 1, linetype = 2) +
+#   labs(title = "Fructose: Observed vs Predicted (test set)",
+#        x = "Observed", y = "Predicted") +
+#   theme_minimal()
+# 
+# # (Optional) quick correlation for context
+# cor(pred_df$observed, pred_df$predicted, use = "complete.obs")
+
+
+```
+
+
+
+```{r}
+run_rf_model <- function(target_col) {
+  
+  # task
+  task <- TaskRegr$new(
+    id = paste0(target_col, "_rf"),
+    backend = df_rasp_fruc %>% 
+      mutate(!!target_col := final_df[[target_col]]),  # add chosen sugar values
+    target = target_col
+  )
+  
+  # remove ID column from features
+  task$select(setdiff(task$feature_names, "base_id"))
+  
+  # split
+  set.seed(123)
+  split <- rsmp("holdout", ratio = 0.8)
+  split$instantiate(task)
+  
+  # features count
+  p <- length(task$feature_names)
+  
+  # learner
+  learner <- lrn(
+    "regr.ranger",
+    num.trees       = 500,
+    importance      = "permutation",
+    mtry            = to_tune(max(1L, floor(sqrt(p)/2)), min(p, floor(sqrt(p)*2))),
+    min.node.size   = to_tune(1L, 20L),
+    sample.fraction = to_tune(0.5, 1.0),
+    splitrule       = to_tune(c("variance", "extratrees"))
+  )
+  
+  # tuning setup
+  inner_rsmp <- rsmp("cv", folds = 5)
+  measure    <- msr("regr.rmse")
+  tuner      <- tnr("random_search")
+  terminator <- trm("evals", n_evals = 50)
+  
+  at <- AutoTuner$new(
+    learner    = learner,
+    resampling = inner_rsmp,
+    measure    = measure,
+    tuner      = tuner,
+    terminator = terminator
+  )
+  
+  # train/test
+  train_ids <- split$train_set(1)
+  test_ids  <- split$test_set(1)
+  
+  at$train(task, train_ids)
+  
+  pred <- at$predict(task, test_ids)
+  
+  rmse_val <- pred$score(msr("regr.rmse"))
+  rsq_val  <- pred$score(msr("regr.rsq"))
+  
+  return(list(RMSE = rmse_val, R2 = rsq_val))
+}
+
+# Glucose
+glucose_results <- run_rf_model("glucose_mean")
+
+# Sucrose
+sucrose_results <- run_rf_model("sucrose_mean")
+
+sucrose_results
+glucose_results
+
+
+
+```
+
+
+
+```{r}
+# ---- PLSR training/testing for raspberries ----
+plsr_raspberry <- function(predictors_df,
+                           target_df,
+                           target_col,              # e.g., "fructose_mean", "glucose_mean", "sucrose_mean"
+                           id_col = "base_id",    # ID column in predictors_df (raspberries)
+                           right_id_col = "id",     # ID column in target_df (final_df)
+                           split_prop = 0.8,
+                           seed = 42,
+                           cv_segments = 5,
+                           scale_predictors = TRUE,
+                           select_method = "onesigma", 
+                           max_ncomp = 25,
+                           randomization_B = 100,
+                           randomization_alpha = 0.05) {
+  
+  stopifnot(target_col %in% names(target_df))
+  stopifnot(id_col %in% names(predictors_df))
+  stopifnot(right_id_col %in% names(target_df))
+  stopifnot(cv_segments >= 2)
+  
+  set.seed(seed)
+  
+  # Join target into predictors (keeps predictors' rows/order)
+  targ_sub <- target_df[, c(right_id_col, target_col), drop = FALSE]
+  df <- dplyr::left_join(
+    predictors_df,
+    targ_sub,
+    by = setNames(right_id_col, id_col)  # join target_df[right_id_col] to predictors_df[id_col]
+  )
+  
+  # Ensure numeric target & drop NAs in target
+  if (!is.numeric(df[[target_col]])) df[[target_col]] <- as.numeric(df[[target_col]])
+  df <- df[!is.na(df[[target_col]]), , drop = FALSE]
+  
+  # Train/test split
+  n <- nrow(df)
+  n_train <- floor(split_prop * n)
+  train_idx <- sample(seq_len(n), size = n_train)
+  train_df <- df[train_idx, , drop = FALSE]
+  test_df  <- df[-train_idx, , drop = FALSE]
+  
+  # Safe cap on components (exclude ID + target from predictor count)
+  p_pred <- ncol(train_df) - 2
+  fold_train_size <- floor(n_train * (cv_segments - 1) / cv_segments)
+  max_comp <- max(1, min(max_ncomp, p_pred, fold_train_size - 1, n_train - 1))
+  
+  # Fit PLSR with CV on training (exclude ID column from RHS)
+  form <- as.formula(paste(target_col, "~ . -", id_col))
+  fit <- pls::plsr(
+    form,
+    data       = train_df,
+    scale      = scale_predictors,
+    validation = "CV",
+    segments   = cv_segments,
+    ncomp      = max_comp
+  )
+  
+  # Choose number of components
+  if (tolower(select_method) == "randomization") {
+    best_ncomp <- pls::selectNcomp(
+      fit, method = "randomization", measure = "RMSEP",
+      B = randomization_B, alpha = randomization_alpha
+    )
+  } else {
+    best_ncomp <- pls::selectNcomp(fit, method = select_method, measure = "RMSEP")
+  }
+  
+  # Clamp to valid integer within fitted range
+  best_ncomp <- as.integer(best_ncomp[1])
+  if (is.na(best_ncomp) || best_ncomp < 1) best_ncomp <- 1
+  best_ncomp <- min(best_ncomp, fit$ncomp)
+  
+  # Predict on test & metrics
+  pred <- as.numeric(predict(fit, newdata = test_df, ncomp = best_ncomp))
+  obs  <- test_df[[target_col]]
+  
+  rmse <- sqrt(mean((pred - obs)^2))
+  r2   <- 1 - sum((pred - obs)^2) / sum((obs - mean(obs))^2)
+  
+  list(
+    metrics = c(Test_RMSE = rmse, Test_R2 = r2),
+    ncomp   = best_ncomp,
+    predictions = data.frame(
+      ID = test_df[[id_col]],
+      observed = obs,
+      predicted = pred,
+      row.names = NULL
+    ),
+    model = fit,
+    train_index = train_idx
+  )
+}
+
+# ---- Helper to print one-liners (same vibe as honey) ----
+print_plsr <- function(name, res) {
+  cat(sprintf(
+    "%s: PLSR (ncomp=%d) → Test RMSE=%.4f | Test R^2=%.4f\n",
+    name, res$ncomp,
+    unname(res$metrics["Test_RMSE"]),
+    unname(res$metrics["Test_R2"])
+  ))
+}
+
+
+```
+
+
+
+```{r}
+run_all_rasp_plsr <- function() {
+  sugars <- c(fructose_mean = "Fructose",
+              glucose_mean  = "Glucose",
+              sucrose_mean  = "Sucrose")
+  out <- lapply(names(sugars), function(tg) {
+    res <- plsr_raspberry(
+      predictors_df = rasp_matched_rows,
+      target_df     = final_df,
+      target_col    = tg,
+      id_col        = "base_id",
+      right_id_col  = "id",
+      seed          = 123
+    )
+    data.frame(Sugar = sugars[[tg]],
+               RMSE  = unname(res$metrics["Test_RMSE"]),
+               R2    = unname(res$metrics["Test_R2"]),
+               ncomp = res$ncomp,
+               check.names = FALSE)
+  })
+  dplyr::bind_rows(out)
+}
+
+rasp_plsr_results <- run_all_rasp_plsr()
+rasp_plsr_results
+
+
+```
+
+
+
+```{r}
+range(final_df$fructose_mean)
+range(final_df$sucrose_mean)
+range(final_df$glucose_mean)
+```
+
+
+
+```{r}
+pkgsRasp <- c(
+  "readxl", "dplyr", "stringr", "tidyr",
+  "mlr3", "mlr3learners", "mlr3tuning", "paradox",
+  "janitor", "pls"
+)
+versions <- sapply(pkgsRasp, function(p) as.character(utils::packageVersion(p)))
+data.frame(Package = pkgsRasp, Version = versions)
+
+```
+
+
+```{r}
+library(ggplot2)
+
+ggplot(final_df, aes(x = fructose_mean)) +
+  geom_histogram(bins = 30, fill = "skyblue", color = "black") +
+  labs(title = "Distribution of Fructose in raspberries", x = "Fructose (mean mg/g)", y = "Number of samples")
+
+ggplot(final_df, aes(x = glucose_mean)) +
+  geom_histogram(bins = 30, fill = "lightgreen", color = "black") +
+  labs(title = "Distribution of Glucose in raspberries", x = "Glucose (mean mg/g)", y = "Number of samples")
+
+ggplot(final_df, aes(x = sucrose_mean)) +
+  geom_histogram(bins = 30, fill = "salmon", color = "black") +
+  labs(title = "Distribution of Sucrose in raspberries", x = "Sucrose (mean mg/g)", y = "Number of samples")
+
+```
+
+
+```{r}
+# Fit and KEEP results for each sugar (named list)
+rasp_plsr_fits <- list(
+  fructose = plsr_raspberry(rasp_matched_rows, final_df, "fructose_mean",
+                            id_col = "sample_id", right_id_col = "id", seed = 123),
+  glucose  = plsr_raspberry(rasp_matched_rows, final_df, "glucose_mean",
+                            id_col = "sample_id", right_id_col = "id", seed = 123),
+  sucrose  = plsr_raspberry(rasp_matched_rows, final_df, "sucrose_mean",
+                            id_col = "sample_id", right_id_col = "id", seed = 123)
+)
+
+
+
+```
+
+
+```{r}
+
+
+plot_pred_vs_obs <-  function(fit, sugar_name = "Sucrose") {
+  df <- fit$predictions
+  
+  ggplot(df, aes(x = observed, y = predicted)) +
+    geom_point(size = 2) +
+    # black 1:1 line, bold
+    geom_abline(slope = 1, intercept = 0, color = "black", linewidth = 1) +
+    # blue regression fit, dotted
+    geom_smooth(method = "lm", se = FALSE, color = "blue",
+                linetype = "dotted", linewidth = 1) +
+    labs(
+      title = paste("PLSR: Observed vs Predicted", sugar_name),
+      x = paste("Observed (HPLC, mean, mg/g)"),
+      y = paste("Predicted (PLSR, mean, mg/g)")
+    ) +
+    coord_equal() +  # makes plot square
+    theme_minimal(base_size = 9)
+}
+
+plot_pred_vs_obs(rasp_plsr_fits$sucrose,  "PLSR: Observed vs Predicted Sucrose")
+
+
+```
+
+
+```{r}
+
+
+```
+
+
+```{r}
+
+
+```
+
+
+
+```{r}
+
+
+```
+
+
+
+```{r}
+
+
+```

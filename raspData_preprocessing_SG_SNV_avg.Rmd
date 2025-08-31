@@ -1,0 +1,628 @@
+---
+title: "raspData_prep_SG_SNV_avg"
+author: "AK"
+date: "2025-08-12"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# =========================
+# SORS preprocessing v2
+# SG -> SNV -> average (tech) -> average (bio)
+# =========================
+
+
+```{r}
+library(prospectr)
+library(tibble)
+library(dplyr)
+library(stringr)
+install.packages("factoextra")   # for PCA plotting and inspection
+library(factoextra)
+library(cluster)
+library(rgl)
+library(readr)
+library(FactoMineR)
+library(tidyr)
+
+
+# Set working directory
+setwd("F:/CSVs_spectral_data")
+
+# List CSV files (replicate data)
+spectra_files_list <- list.files(pattern = "^[0-9]{2}_R[1-3]\\.csv$")
+length(spectra_files_list)
+head(spectra_files_list)
+
+```
+
+
+
+```{r}
+# --- Combine replicate spectra without averaging ---
+combined_tech_df <- NULL
+
+for (csv_file in spectra_files_list) {
+  raw_spectra_df <- read.csv(csv_file, header = FALSE, stringsAsFactors = FALSE, check.names = FALSE)
+  colnames(raw_spectra_df) <- as.character(unlist(raw_spectra_df[2, ]))
+  spectra_df <- raw_spectra_df[-c(1, 2), , drop = FALSE]
+
+  # find the wavenumber column once per file (assume named "XAxis")
+  wn_vec <- as.numeric(spectra_df[["XAxis"]])
+
+  # get the three OffsetBaselined columns (tech replicates) from THIS file
+  off_cols <- grep("OffsetBaselined", names(spectra_df), value = TRUE, ignore.case = TRUE)
+  tech_df  <- spectra_df[, off_cols, drop = FALSE]
+  tech_df[] <- lapply(tech_df, as.numeric)
+
+  # label columns as <file>_t1, t2, t3
+  file_base <- tools::file_path_sans_ext(csv_file)  # e.g., "01_R1"
+  colnames(tech_df) <- paste0(file_base, "_t", seq_along(off_cols))
+
+  # bind: only add Wavenumber once (from the first file)
+  if (is.null(combined_tech_df)) {
+    combined_tech_df <- data.frame(Wavenumber = wn_vec, tech_df, check.names = FALSE)
+  } else {
+    combined_tech_df <- cbind(combined_tech_df, tech_df)
+  }
+}
+
+```
+
+
+```{r}
+# 2) Trim zero-intensity region
+trim_min <- 350  
+keep_idx <- !is.na(combined_tech_df$Wavenumber) & combined_tech_df$Wavenumber >= trim_min
+trimmed_df <- combined_tech_df[keep_idx, , drop = FALSE]
+```
+
+
+```{r}
+# 3) Prep for SG + SNV
+wn_out        <- trimmed_df$Wavenumber
+tech_matrix   <- as.matrix(trimmed_df[, -1, drop = FALSE])  # cols = tech replicates
+tech_matrix_t <- t(tech_matrix) # rows = tech replicates, cols = wavenumbers
+colnames(tech_matrix_t) <- wn_out
+
+```
+
+
+```{r}
+# 4) SG smoothing, then SNV (per technical replicate)
+sg_mat  <- prospectr::savitzkyGolay(tech_matrix_t, p = 7, w = 31, m = 0)
+snv_mat <- prospectr::standardNormalVariate(sg_mat)
+
+
+```
+
+
+
+```{r}
+# 5) Build a tidy df with replicate IDs
+snv_tech_df <- as.data.frame(snv_mat, check.names = FALSE) %>%
+  rownames_to_column("rep_id")   # e.g., "01_R1_t1"
+
+```
+
+
+
+```{r}
+# 6) Average technical replicates -> biological replicate spectra (01_R1, 01_R2, 01_R3)
+bio_rep_df <- snv_tech_df %>%
+  mutate(bio_id  = sub("_t[0-9]+$", "", rep_id)) %>%     # "01_R1"
+  group_by(bio_id) %>%
+  summarise(across(where(is.numeric), ~ mean(.x, na.rm = TRUE)), .groups = "drop") %>%
+  arrange(bio_id)
+```
+
+
+
+
+```{r}
+# 7) Average biological replicates -> one spectrum per sample (01, 02, ...)
+sample_spec_df <- bio_rep_df %>%
+  mutate(sample_id = sub("_R[0-9]+$", "", bio_id)) %>%   # "01"
+  group_by(sample_id) %>%
+  summarise(across(where(is.numeric), ~ mean(.x, na.rm = TRUE)), .groups = "drop") %>%
+  arrange(sample_id)
+
+# to be imported in spectral_regions.Rmd for overlaying plots
+saveRDS(sample_spec_df, "sample_spec_df.rds")
+
+
+```
+
+
+
+
+```{r}
+readr::write_csv(sample_spec_df, "rasp_sample_SG_SNV_final.csv")
+```
+
+
+########################################
+
+#  Performing PCA for all 70 predictors 
+
+########################################
+
+```{r}
+# performing PCA
+# Store IDs separately
+sample_ids <- sample_spec_df$sample_id
+
+# Extract only spectral values (numeric columns)
+spectra_matrix <- sample_spec_df %>%
+  select(-sample_id) %>%
+  as.matrix()
+
+# prcomp automatically centers variables; scale. = TRUE will also standardise them
+pca_res <- prcomp(spectra_matrix, center = TRUE, scale. = TRUE)
+
+# Quick summary
+summary(pca_res)    # variance explained per PC
+
+
+```
+
+
+```{r}
+# Extract PCA scores (sample positions in PC space)
+scores <- as.data.frame(pca_res$x)   # PCs as columns
+scores$sample_id <- sample_ids
+# Distance from the origin (using first few PCs, e.g. PC1–PC2 or PC1–PC5)
+scores$dist_pc2 <- sqrt(scores$PC1^2 + scores$PC2^2)  # 2D distance
+scores$dist_pc5 <- sqrt(rowSums(scores[,1:5]^2))      # 5D distance
+
+# Rank samples by distance
+scores_ranked_pc2 <- scores %>% arrange(desc(dist_pc2))
+scores_ranked_pc5 <- scores %>% arrange(desc(dist_pc5))
+
+# Show top 5 most different sample IDs
+head(scores_ranked_pc2$sample_id, 5)  # top 5 by PC1+PC2
+head(scores_ranked_pc5$sample_id, 5)  # top 5 by PC1–PC5
+
+```
+
+
+
+```{r}
+library(dplyr)
+library(tidyr)
+library(stringr)
+
+# To create df to be used for spectral plots overlay in F:/CSVs_pure_sugars_and_citric_acid/spectral_regions.Rmd
+
+# --- tech_matrix_t: rows = tech replicate IDs ("01_R1_t1"), cols = wavenumbers (as numeric/character) ---
+
+# 1) Put tech_matrix_t into a tidy data frame
+snv_tech_df <- as.data.frame(tech_matrix_t, check.names = FALSE) %>%
+  tibble::rownames_to_column("rep_id")
+
+# If column names are characters of wavenumbers, keep them as is.
+# 2) Parse IDs → sample ("01"), bio ("01_R1")
+id_df <- snv_tech_df %>%
+  mutate(
+    bio_id    = sub("_t[0-9]+$", "", rep_id),          # "01_R1"
+    sample_id = sub("_R[0-9]+$", "", bio_id)           # "01"
+  )
+
+# 3) Average technical replicates → one spectrum per biological replicate
+bio_rep_df <- id_df %>%
+  group_by(bio_id) %>%
+  summarise(across(where(is.numeric), ~ mean(.x, na.rm = TRUE)), .groups = "drop")
+
+# 4) Average biological replicates → one raw spectrum per sample
+sample_spec_raw <- bio_rep_df %>%
+  mutate(sample_id = sub("_R[0-9]+$", "", bio_id)) %>%
+  group_by(sample_id) %>%
+  summarise(across(where(is.numeric), ~ mean(.x, na.rm = TRUE)), .groups = "drop") %>%
+  arrange(sample_id)
+
+# 5) Long format for convenience (first col = sample_id, remaining = wavenumbers)
+rasp_lines_raw_long <- sample_spec_raw %>%
+  pivot_longer(-sample_id, names_to = "Wavenumber", values_to = "intensity") %>%
+  mutate(Wavenumber = as.numeric(Wavenumber))
+
+# 6) Build a list for selected lines (e.g., 28 and 67) — RAW spectra (no SG/SNV)
+make_series_from_sample_ids <- function(long_df, ids, prefix = "LineRaw") {
+  out <- vector("list", length(ids))
+  names(out) <- paste0(prefix, ":", ids)
+  for (i in seq_along(ids)) {
+    sid <- ids[i]
+    out[[i]] <- long_df %>%
+      filter(sample_id == sid) %>%
+      transmute(Wavenumber, intensity, group = paste0(prefix, ":", sid))
+  }
+  out
+}
+
+lines_series_raw <- make_series_from_sample_ids(rasp_lines_raw_long, c("28","67"), prefix = "LineRaw")
+
+# Save the raw series list for later use in overlay
+saveRDS(lines_series_raw, "F:/CSVs_spectral_data/lines_series_raw.rds")
+
+
+
+```
+
+
+```{r}
+# Scree plot (variance explained) for raspberries
+fviz_eig(pca_res, addlabels = TRUE, barfill = "steelblue", barcolor = "steelblue") +
+  labs(title = "Scree plot (Raspberry spectra)",
+       x = "Dimensions",
+       y = "Percentage of explained variance")
+
+
+# PCA score plot
+fviz_pca_ind(pca_res,
+             geom.ind = "point",
+             pointshape = 21,
+             fill.ind = "skyblue",
+             col.ind = "black",
+             repel = TRUE) +
+  labs(title = "PCA of Raspberry Spectra")
+
+
+```
+
+```{r}
+# ---- Read honey data ----
+honey_df <- read.csv("F:/Regression_modelling/UK_honey_data.csv", check.names = FALSE)
+
+# Store sample IDs separately
+honey_ids <- honey_df[[1]]
+
+# Extract only spectral values (numeric columns)
+honey_matrix <- honey_df[, -1] %>% as.matrix()
+
+# ---- PCA ----
+pca_honey <- prcomp(honey_matrix, center = TRUE, scale. = TRUE)
+
+# ---- Scree plot ----
+fviz_eig(pca_honey, addlabels = TRUE, barfill = "steelblue", barcolor = "steelblue") +
+  ggplot2::labs(title = "Scree plot (Honey spectra)",
+                y = "Percentage of explained variance", x = "Dimensions")
+
+# ---- PCA scores plot ----
+fviz_pca_ind(pca_honey,
+             geom = "point", pointsize = 2, repel = TRUE,
+             title = "PCA of Honey Spectra") +
+  ggplot2::theme_minimal()
+
+
+
+```
+
+```{r}
+# Install if needed
+install.packages("plotly")
+
+library(plotly)
+
+# Extract scores for first 3 PCs
+pca_scores <- as.data.frame(pca_res$x[, 1:3])
+colnames(pca_scores) <- c("PC1", "PC2", "PC3")
+
+# Add sample IDs if you want them as hover text
+pca_scores$SampleID <- rownames(pca_scores)
+
+# Create interactive 3D scatter plot
+plot_ly(
+  data = pca_scores,
+  x = ~PC1, y = ~PC2, z = ~PC3,
+  type = "scatter3d",
+  mode = "markers",
+  marker = list(size = 5, color = ~PC1, colorscale = "Viridis"),
+  text = ~SampleID, hoverinfo = "text"
+) %>%
+  layout(
+    title = "3D PCA Score Plot of Raspberry Spectra",
+    scene = list(
+      xaxis = list(title = "PC1"),
+      yaxis = list(title = "PC2"),
+      zaxis = list(title = "PC3")
+    )
+  )
+
+```
+
+
+
+
+```{r}
+
+# coordinates of samples in PC space
+pca_scores <- pca_res$x
+
+# K-means clustering ( 3 clusters)
+set.seed(123)
+kmeans_res <- kmeans(pca_scores, centers = 4)
+
+# adding the cluster assignments to PCA scores
+pca_scores_df <- as.data.frame(pca_scores)
+pca_scores_df$cluster <- as.factor(kmeans_res$cluster)
+
+# plotting the 3D PCA again, colored by cluster
+plot3d(pca_scores_df$PC1, pca_scores_df$PC2, pca_scores_df$PC3, col = pca_scores_df$cluster, size = 5)
+
+# legend 
+legend3d("topright", legend = levels(pca_scores_df$cluster), col = 1:3, pch = 16)
+
+```
+
+
+##################################################
+
+## preparing 68 predictors and targets for PCA ML
+
+##################################################
+
+
+```{r}
+# 1) Read targets (68 rows, F18 removed) and normalize IDs
+sugars68 <- read_csv("F:/Regression_modelling/Raspberry_Modelling/final_df_68.csv") %>%
+  mutate(id = as.integer(id))
+
+# 2) Normalize sample IDs in spectra (kills leading zeros)
+spec70 <- sample_spec_df %>%
+  mutate(sample_id = as.integer(sample_id))
+
+# 3) Keep only overlapping samples and align order
+common_ids <- intersect(spec70$sample_id, sugars68$id)
+
+spec68   <- spec70   %>% filter(sample_id %in% common_ids) %>% arrange(sample_id)
+sugars68 <- sugars68 %>% filter(id        %in% common_ids) %>% arrange(id)
+
+stopifnot(identical(spec68$sample_id, sugars68$id))  # must be TRUE
+
+```
+
+```{r}
+
+# 1) Extract only predictor matrix (drop sample_id)
+predictor_matrix <- spec68 %>%
+  select(-sample_id)
+
+# 2) Run PCA with prcomp
+pca_res_68 <- prcomp(predictor_matrix, center = TRUE, scale. = TRUE)
+
+# 3) 2D PCA plot
+fviz_pca_ind(pca_res_68,
+             geom.ind = "point",
+             pointshape = 21,
+             fill.ind = "skyblue",
+             col.ind = "black",
+             repel = TRUE) +
+  labs(title = "PCA of Raspberry Spectra (68 samples)")
+
+
+```
+
+
+
+
+```{r}
+# --- Decide how many PCs to keep ---
+var_exp <- (pca_res_68$sdev^2) / sum(pca_res_68$sdev^2)  # variance per PC
+cum_exp <- cumsum(var_exp)                                # cumulative variance
+
+# pick the smallest number of PCs reaching ~90% cumulative variance
+k_90 <- which(cum_exp >= 0.90)[1]
+k_90
+cum_exp[k_90]
+
+# You can adjust this threshold if you want (e.g., 95%)
+k <- k_90   # <-- change to a fixed number if you prefer, e.g., k <- 10
+
+# --- Build the predictors table: PC1..PCk + sample_id ---
+pca_scores <- as.data.frame(pca_res_68$x[, 1:k, drop = FALSE])
+pca_scores$sample_id <- spec68$sample_id  # keeps alignment with sugars68
+
+
+```
+
+
+```{r}
+# --- Merge PCs (predictors) with target sugars ---
+ml_data <- sugars68 %>%
+  inner_join(pca_scores, by = c("id" = "sample_id"))
+
+# --- Sanity checks ---
+stopifnot(nrow(ml_data) == 68)  # still 68 samples
+stopifnot(!anyNA(ml_data))      # no missing values
+
+# See first few rows
+head(ml_data)
+
+```
+
+
+
+
+
+
+
+```{r}
+
+```
+
+
+```{r}
+
+```
+
+```{r}
+# Build ML dataframe: PCs as predictors, fructose as target
+df_pca_fruc <- bind_cols(
+  fructose_mean = sugars68$fructose_mean,
+  scores %>% select(-sample_id)
+)
+
+# mlr3 task + split + learner (same as before, but on PCs)
+library(mlr3); library(mlr3learners); library(mlr3tuning); library(paradox)
+
+task_fruc_pca <- as_task_regr(fructose_mean ~ ., data = df_pca_fruc)
+
+set.seed(123)
+spl <- rsmp("holdout", ratio = 0.8)
+spl$instantiate(task_fruc_pca)
+
+p <- length(task_fruc_pca$feature_names)
+
+learner_rf <- lrn(
+  "regr.ranger",
+  num.trees       = 500,
+  importance      = "permutation",
+  mtry            = to_tune(max(1L, floor(sqrt(p)/2)), min(p, floor(sqrt(p)*2))),
+  min.node.size   = to_tune(1L, 20L),
+  sample.fraction = to_tune(0.5, 1.0),
+  splitrule       = to_tune(c("variance", "extratrees"))
+)
+
+inner_rsmp <- rsmp("cv", folds = 5)
+measure    <- msr("regr.rmse")
+tuner      <- tnr("random_search")
+terminator <- trm("evals", n_evals = 50)
+
+at_rf <- AutoTuner$new(
+  learner    = learner_rf,
+  resampling = inner_rsmp,
+  measure    = measure,
+  tuner      = tuner,
+  terminator = terminator
+)
+
+train_ids <- spl$train_set(1)
+test_ids  <- spl$test_set(1)
+
+at_rf$train(task_fruc_pca, train_ids)
+pred <- at_rf$predict(task_fruc_pca, test_ids)
+
+rmse_val <- pred$score(msr("regr.rmse"))
+rsq_val  <- pred$score(msr("regr.rsq"))
+rmse_val; rsq_val
+
+
+```
+
+
+
+
+```{r}
+pkgsPrep <- c(
+  "prospectr",
+  "tibble",
+  "dplyr",
+  "stringr",
+  "factoextra",
+  "cluster",
+  "rgl",
+  "readr",
+  "plotly",
+  "FactoMineR"
+)
+
+sapply(pkgsPrep, packageVersion)
+
+```
+
+
+
+
+```{r}
+
+```
+
+
+
+
+
+```{r}
+
+```
+
+
+
+
+```{r}
+
+```
+
+
+
+
+```{r}
+
+```
+
+
+
+```{r}
+
+```
+
+
+
+
+```{r}
+
+```
+
+
+
+
+```{r}
+
+```
+
+
+
+
+```{r}
+
+```
+
+
+
+
+
+```{r}
+
+```
+
+
+
+
+
+```{r}
+
+```
+
+
+
+
+```{r}
+
+```
+
+
+
+
+```{r}
+
+```
+
+
+
+
+
+```{r}
+
+```
+

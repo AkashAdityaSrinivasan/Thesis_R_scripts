@@ -1,0 +1,529 @@
+---
+title: "Honey_regression_attempt3"
+author: "AK"
+date: "2025-08-14"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+
+
+```{r}
+# Clear workspace
+#rm(list=ls())
+
+# Close any open graphics devices
+graphics.off()
+
+library(dplyr)
+library(caret)
+library(ranger)
+
+install.packages("pls")
+library(pls)
+
+install.packages("randomForest")
+library(randomForest)
+
+set.seed(666)
+
+setwd("F:/Regression_modelling")
+```
+
+
+```{r}
+# reading the csvs
+
+honey.spec.pred <- read.csv("UK_honey_data.csv")
+
+honey.hplc.targ <- read.csv("heather_honey_all_sugars_2025.csv")
+
+```
+
+
+# Regression Modelling Fructose
+  
+```{r}
+# data frame for all sugars
+honey_df <- honey.spec.pred %>%
+  left_join(
+    honey.hplc.targ %>% select(sample, fructose, glucose, sucrose, maltose), 
+    by = c("X" = "sample")
+  )
+
+
+# data frame construction for regression predictors vs fructose
+fructose_df <- honey.spec.pred %>%
+  left_join(
+    honey.hplc.targ %>% select(sample, fructose),
+    by = c("X" = "sample")
+  )
+
+# generating training indices to be used to split data
+fruc.train.indices <- sample(
+  seq_len(nrow(fructose_df)),
+  size = floor(0.8 * nrow(fructose_df))
+)
+
+# creating training and testing sets
+fruc.train.set <- fructose_df[fruc.train.indices, ]
+fruc.test.set  <- fructose_df[-fruc.train.indices, ]
+
+# 5-fold CV, random search
+ctrl <- trainControl(method = "cv", number = 3, search = "random")
+
+# Build a random grid (random search) over mtry, splitrule, min.node.size
+p <- ncol(fruc.train.set) - 2  # exclude X and fructose
+n_trials <- 20                 # budget for random combos
+
+tuneGrid <- unique(data.frame(
+  mtry  = sample(seq(max(2, floor(p*0.1)), 
+                     max(3, floor(p*0.6))), 
+                 n_trials, replace = TRUE),
+  splitrule = sample(c("variance", "extratrees"), 
+                     n_trials, replace = TRUE),
+  min.node.size = sample(1:10, n_trials, replace = TRUE)
+))
+
+# Run tuning with ranger backend (we still exclude X in the formula)
+tuned_fruc <- train(
+  fructose ~ . - X,
+  data = fruc.train.set,
+  method = "ranger",
+  trControl = ctrl,
+  tuneGrid  = tuneGrid,
+  num.trees = 300,
+  importance = "impurity"
+)
+
+best.mtry          <- tuned_fruc$bestTune$mtry
+best.min.node.size <- tuned_fruc$bestTune$min.node.size
+
+
+fruc.trained <- randomForest(
+  fructose ~ . - X,          
+  data       = fruc.train.set,
+  mtry       = best.mtry,
+  nodesize   = best.min.node.size,   # mapped from ranger's min.node.size
+  ntree      = 500,               
+  importance = TRUE,
+  na.action  = na.omit        
+)
+
+# model's prediction of the target from test set
+fruc.prediction <- predict(fruc.trained, fruc.test.set)
+
+fruc.obs  <- fruc.test.set$fructose
+fruc.rmse <- sqrt(mean((fruc.prediction - fruc.obs)^2))
+fruc.rsq  <- 1 - sum((fruc.prediction - fruc.obs)^2) / sum((fruc.obs - mean(fruc.obs))^2)
+
+cat(sprintf("Test RMSE = %.4f | Test R^2 = %.4f\n", fruc.rmse, fruc.rsq))
+
+
+```
+
+
+```{r}
+range(honey_df$fructose)
+range(honey_df$glucose)
+range(honey_df$sucrose)
+range(honey_df$maltose)
+
+```
+
+
+
+```{r}
+# function to train models using RF 
+rf_sugar <- function(predictors_df,
+                     target_df,
+                     target_col,    # e.g., "fructose", "glucose"
+                     id_col = "X",  # ID column in predictors_df
+                     right_id_col = "sample",# ID column in target_df
+                     split_prop = 0.8,
+                     ntree = 1000,
+                     seed = 42) {
+
+  stopifnot(target_col %in% names(target_df))
+  stopifnot(id_col %in% names(predictors_df))
+  stopifnot(right_id_col %in% names(target_df))
+
+  # Keep only ID + target from the target table
+  targ_sub <- target_df[, c(right_id_col, target_col), drop = FALSE]
+
+  # Join target into predictors (keeps predictors' order/rows)
+  df <- left_join(predictors_df, targ_sub,
+                  by = setNames(right_id_col, id_col))
+
+  # (Optional but safe) drop rows without target
+  df <- df[!is.na(df[[target_col]]), , drop = FALSE]
+
+  # Train/test split
+  set.seed(seed)
+  n <- nrow(df)
+  n_train <- floor(split_prop * n)
+  train_idx <- sample(seq_len(n), size = n_train)
+  train_df <- df[train_idx, , drop = FALSE]
+  test_df  <- df[-train_idx, , drop = FALSE]
+
+  # Formula: use all columns except the ID as predictors
+  form <- as.formula(paste(target_col, "~ . -", id_col))
+
+  # Fit RF
+  rf_fit <- randomForest(
+    form,
+    data = train_df,
+    ntree = ntree,
+    importance = TRUE,
+    na.action = na.omit
+  )
+
+  # Predict on test
+  pred <<- predict(rf_fit, newdata = test_df)
+  obs <<- test_df[[target_col]]
+
+  # Metrics
+  rmse <- sqrt(mean((pred - obs)^2))
+  r2   <- 1 - sum((pred - obs)^2) / sum((obs - mean(obs))^2)
+
+  # Also report OOB metrics from training
+  oob_rmse <- sqrt(tail(rf_fit$mse, 1))
+  oob_r2   <- tail(rf_fit$rsq, 1)
+
+  list(
+    metrics = c(Test_RMSE = rmse, Test_R2 = r2),
+    oob     = c(OOB_RMSE = oob_rmse, OOB_R2 = oob_r2),
+    predictions = data.frame(
+      ID = test_df[[id_col]],
+      observed = obs,
+      predicted = pred,
+      row.names = NULL
+    ),
+    model = rf_fit,
+    train_index = train_idx
+  )
+}
+
+```
+
+
+
+
+```{r}
+res_fructose <- rf_sugar(honey.spec.pred, honey.hplc.targ, target_col = "fructose")
+res_glucose  <- rf_sugar(honey.spec.pred, honey.hplc.targ, target_col = "glucose")
+res_sucrose  <- rf_sugar(honey.spec.pred, honey.hplc.targ, target_col = "sucrose")
+res_maltose  <- rf_sugar(honey.spec.pred, honey.hplc.targ, target_col = "maltose")
+
+```
+
+
+```{r}
+library(ggplot2)
+
+plot_pred_obs <- function(res, target_name) {
+  df <- res$predictions
+  names(df)[names(df)=="predicted"] <- "Pred"
+  names(df)[names(df)=="observed"]  <- "Obs"
+
+  # common limits for both axes + small padding
+  lims <- range(c(df$Pred, df$Obs), na.rm = TRUE)
+  pad  <- 0.02 * diff(lims)
+  lims <- lims + c(-pad, pad)
+
+  # metrics label
+  rmse <- unname(res$metrics["Test_RMSE"])
+  r2   <- unname(res$metrics["Test_R2"])
+  lbl  <- sprintf("RMSE = %.3f\nR² = %.3f", rmse, r2)
+
+  ggplot(df, aes(Pred, Obs)) +
+    geom_point(size = 1, alpha = 0.85) +
+    geom_abline(intercept = 0, slope = 1, linewidth = 0.5) +            # 1:1 line
+    geom_smooth(method = "lm", se = FALSE, linetype = "22", linewidth = 0.5) +
+    coord_equal(xlim = lims, ylim = lims) +
+    labs(
+      title = paste0(target_name, ": Predicted vs Observed, g/100g"),
+      x = paste0("Predicted ", target_name),
+      y = paste0("Observed ", target_name)
+    ) +
+    annotate("text",
+             x = lims[1] + 0.02*diff(lims),
+             y = lims[2] - 0.02*diff(lims),
+             hjust = 0, vjust = 1,
+             label = lbl) +
+    theme_bw(base_size = 11) +
+    theme(
+      panel.grid.minor = element_blank(),
+      plot.title = element_text(face = "plain"),
+      axis.title = element_text(size = 13),
+      aspect.ratio = 1
+    )
+}
+
+p_glucose  <- plot_pred_obs(res_glucose,  "Glucose (Honey)")
+
+ggsave("pred_obs_glucose.png", p_glucose, width = 5, height = 5, dpi = 300)
+
+
+```
+
+```{r}
+print("Fructose")
+res_fructose$metrics
+
+print("Glucose")
+res_glucose$metrics
+
+print("Sucrose")
+res_sucrose$metrics
+
+print("Maltose")
+res_maltose$metrics
+```
+
+
+
+```{r}
+
+# PLSR workflow  ----------------
+
+# 1) Build dataframe for fructose 
+fructose_df_plsr <- honey.spec.pred %>%
+  left_join(
+    honey.hplc.targ %>% select(sample, fructose),
+    by = c("X" = "sample")
+  )
+
+# 2) Train/test split (80/20) with its own index
+set.seed(42)
+fruc_train_idx_plsr <- sample(
+  seq_len(nrow(fructose_df_plsr)),
+  size = floor(0.8 * nrow(fructose_df_plsr))
+)
+
+fruc_train_plsr <- fructose_df_plsr[fruc_train_idx_plsr, ]
+fruc_test_plsr  <- fructose_df_plsr[-fruc_train_idx_plsr, ]
+
+# 3) Fit PLSR on training with CV to pick components
+#    Safe cap on max components for speed/stability
+p_pred_plsr    <- ncol(fruc_train_plsr) - 2   # exclude X and fructose
+max_comp_plsr  <- max(2, min(25, p_pred_plsr, nrow(fruc_train_plsr) - 1))
+
+plsr_fruc_model <- plsr(
+  fructose ~ . - X,      # exclude the ID column X
+  data       = fruc_train_plsr,
+  scale      = TRUE,     # recommended for spectra
+  validation = "CV",
+  segments   = 5,
+  ncomp      = max_comp_plsr
+)
+
+# Choose number of components from CV (one-standard-error rule)
+best_ncomp_plsr <- selectNcomp(plsr_fruc_model, method = "onesigma", measure = "RMSEP")
+# (alternative: method = "lowest" or "randomization" with B/alpha)
+
+
+best_ncomp_plsr <- as.integer(best_ncomp_plsr[1])
+if (is.na(best_ncomp_plsr) || best_ncomp_plsr < 1) best_ncomp_plsr <- 1
+best_ncomp_plsr <- min(best_ncomp_plsr, plsr_fruc_model$ncomp)
+
+cat("Fitted ncomp:", plsr_fruc_model$ncomp, " | Using ncomp:", best_ncomp_plsr, "\n")
+
+# 4) Predict on test + metrics
+plsr_fruc_pred <- as.numeric(
+  predict(plsr_fruc_model, newdata = fruc_test_plsr, ncomp = best_ncomp_plsr)
+)
+plsr_fruc_obs  <- fruc_test_plsr$fructose
+
+plsr_fruc_rmse <- sqrt(mean((plsr_fruc_pred - plsr_fruc_obs)^2))
+plsr_fruc_r2   <- 1 - sum((plsr_fruc_pred - plsr_fruc_obs)^2) / sum((plsr_fruc_obs - mean(plsr_fruc_obs))^2)
+
+cat(sprintf("PLSR (ncomp = %d) → Test RMSE = %.4f | Test R^2 = %.4f\n",
+            best_ncomp_plsr, plsr_fruc_rmse, plsr_fruc_r2))
+
+# (optional) quick CV diagnostic:
+# validationplot(plsr_fruc_model, val.type = "RMSEP")
+
+
+```
+
+
+
+
+```{r}
+
+# CV RMSEP curve
+print(RMSEP(plsr_fruc_model, estimate = "CV"))
+validationplot(plsr_fruc_model, val.type = "RMSEP")
+
+# CV R^2 curve
+print(R2(plsr_fruc_model, estimate = "CV"))
+
+
+```
+
+
+
+
+```{r}
+
+
+# PLSR training/testing function 
+
+plsr_sugar <- function(predictors_df,
+                       target_df,
+                       target_col,    # e.g., "fructose", "glucose"
+                       id_col = "X",  # ID column in predictors_df
+                       right_id_col = "sample", # ID column in target_df
+                       split_prop = 0.8,
+                       seed = 42,
+                       cv_segments = 5,
+                       scale_predictors = TRUE,
+                       select_method = "onesigma", 
+                       max_ncomp = 25,
+                       randomization_B = 100,
+                       randomization_alpha = 0.05) {
+
+  stopifnot(target_col %in% names(target_df))
+  stopifnot(id_col %in% names(predictors_df))
+  stopifnot(right_id_col %in% names(target_df))
+  stopifnot(cv_segments >= 2)
+
+  set.seed(seed)
+
+  # Join target into predictors (keeps predictors' order/rows)
+  targ_sub <- target_df[, c(right_id_col, target_col), drop = FALSE]
+  df <- left_join(predictors_df, targ_sub, by = setNames(right_id_col, id_col))
+
+  # Ensure numeric target & drop missing targets
+  if (!is.numeric(df[[target_col]])) df[[target_col]] <- as.numeric(df[[target_col]])
+  df <- df[!is.na(df[[target_col]]), , drop = FALSE]
+
+  # Train/test split
+  n <- nrow(df)
+  n_train <- floor(split_prop * n)
+  train_idx <- sample(seq_len(n), size = n_train)
+  train_df <- df[train_idx, , drop = FALSE]
+  test_df  <- df[-train_idx, , drop = FALSE]
+
+  # Safe cap on components
+  p_pred <- ncol(train_df) - 2                      # exclude ID + target
+  fold_train_size <- floor(n_train * (cv_segments - 1) / cv_segments)
+  max_comp <- max(1, min(max_ncomp, p_pred, fold_train_size - 1, n_train - 1))
+
+  # Fit PLSR with CV on training (exclude ID column)
+  form <- as.formula(paste(target_col, "~ . -", id_col))
+  fit <- plsr(
+    form,
+    data       = train_df,
+    scale      = scale_predictors,
+    validation = "CV",
+    segments   = cv_segments,
+    ncomp      = max_comp
+  )
+
+  # Choose number of components
+  if (tolower(select_method) == "randomization") {
+    best_ncomp <- selectNcomp(
+      fit, method = "randomization", measure = "RMSEP",
+      B = randomization_B, alpha = randomization_alpha
+    )
+  } else {
+    best_ncomp <- selectNcomp(fit, method = select_method, measure = "RMSEP")
+  }
+
+  # Clamp ncomp to a valid integer within fitted range
+  best_ncomp <- as.integer(best_ncomp[1])
+  if (is.na(best_ncomp) || best_ncomp < 1) best_ncomp <- 1
+  best_ncomp <- min(best_ncomp, fit$ncomp)
+
+  # Predict on test & metrics
+  pred <- as.numeric(predict(fit, newdata = test_df, ncomp = best_ncomp))
+  obs  <- test_df[[target_col]]
+
+  rmse <- sqrt(mean((pred - obs)^2))
+  r2   <- 1 - sum((pred - obs)^2) / sum((obs - mean(obs))^2)
+
+  list(
+    metrics = c(Test_RMSE = rmse, Test_R2 = r2),
+    ncomp   = best_ncomp,
+    predictions = data.frame(
+      ID = test_df[[id_col]],
+      observed = obs,
+      predicted = pred,
+      row.names = NULL
+    ),
+    model = fit,
+    train_index = train_idx
+  )
+}
+
+# Examples:
+# res_fructose_plsr <- plsr_sugar(honey.spec.pred, honey.hplc.targ, target_col = "fructose")
+res_glucose_plsr  <- plsr_sugar(honey.spec.pred, honey.hplc.targ, target_col = "glucose")
+res_sucrose_plsr  <- plsr_sugar(honey.spec.pred, honey.hplc.targ, target_col = "sucrose")
+res_maltose_plsr  <- plsr_sugar(honey.spec.pred, honey.hplc.targ, target_col = "maltose")
+
+```
+
+
+
+
+```{r}
+print_plsr <- function(name, res) {
+  cat(sprintf(
+    "%s: PLSR (ncomp=%d) → Test RMSE=%.4f | Test R^2=%.4f\n",
+    name, res$ncomp,
+    unname(res$metrics["Test_RMSE"]),
+    unname(res$metrics["Test_R2"])
+  ))
+}
+
+print_plsr("glucose", res_glucose_plsr)
+print_plsr("sucrose", res_sucrose_plsr)
+print_plsr("maltose", res_maltose_plsr)
+
+```
+
+
+
+
+```{r}
+pkgs <- c("dplyr","caret","ranger","pls","randomForest","ggplot2")
+sapply(pkgs, packageVersion)
+
+
+```
+
+
+
+```{r}
+library(ggplot2)
+
+ggplot(honey_df, aes(x = fructose)) +
+  geom_histogram(bins = 30, fill = "skyblue", color = "black") +
+  labs(title = "Distribution of Fructose in Honey", x = "Fructose (g/100 g honey)", y = "Number of samples")
+
+ggplot(honey_df, aes(x = glucose)) +
+  geom_histogram(bins = 30, fill = "lightgreen", color = "black") +
+  labs(title = "Distribution of Glucose in Honey", x = "Glucose (g/100 g honey)", y = "Number of samples")
+
+ggplot(honey_df, aes(x = sucrose)) +
+  geom_histogram(bins = 30, fill = "salmon", color = "black") +
+  labs(title = "Distribution of Sucrose in Honey", x = "Sucrose (g/100 g honey)", y = "Number of samples")
+
+ggplot(honey_df, aes(x = maltose)) +
+  geom_histogram(bins = 30, fill = "orchid", color = "black") +
+  labs(title = "Distribution of Maltose in Honey", x = "Maltose (g/100 g honey)", y = "Number of samples")
+
+
+```
+
+
+
+```{r}
+
+```
